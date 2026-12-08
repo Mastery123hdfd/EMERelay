@@ -1,157 +1,73 @@
-const WebSocket = require("ws");
+const WebSocket = require('ws');
 
-const wss = new WebSocket.Server({ port: 8080 });
+const port = Number(process.env.PORT || 8080);
+const wss = new WebSocket.Server({ port });
+const clients = new Set();
+let matchClosed = false;
 
-let clients = [];
-let negotiated = false;
-let shuttingDown = false;
-
-function sendJson(ws, packet, callback) {
-    if (ws.readyState !== WebSocket.OPEN) {
-        if (callback) callback(new Error("Client is not connected"));
-        return;
-    }
-
-    ws.send(JSON.stringify(packet), callback);
+function send(client, packet) {
+  if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(packet));
 }
 
-function finishMatch(packet, closeCode = 1000, closeReason = "Game finished") {
-    if (shuttingDown) return;
-    shuttingDown = true;
-
-    const matchClients = [...clients].filter(
-        client => client.readyState === WebSocket.OPEN
-    );
-
-    if (matchClients.length === 0) {
-        closeMatchClients(closeCode, closeReason);
-        return;
-    }
-
-    let pending = matchClients.length;
-    let finalized = false;
-
-    const finalize = () => {
-        if (finalized) return;
-        finalized = true;
-        closeMatchClients(closeCode, closeReason);
-    };
-
-    for (const client of matchClients) {
-        sendJson(client, packet, () => {
-            pending -= 1;
-            if (pending === 0) finalize();
-        });
-    }
-
-    // Ensure a stalled client cannot keep the match open.
-    setTimeout(finalize, 500);
-}
-
-function closeMatchClients(closeCode, closeReason) {
+function closeMatch(winner) {
+  if (matchClosed) return;
+  matchClosed = true;
+  const packet = JSON.stringify({ type: 'game end', winner: winner || '' });
+  for (const client of clients) {
+    if (client.readyState === WebSocket.OPEN) client.send(packet);
+  }
+  // Let the end packet flush before closing both connections.
+  setTimeout(() => {
     for (const client of clients) {
-        if (
-            client.readyState === WebSocket.OPEN ||
-            client.readyState === WebSocket.CONNECTING
-        ) {
-            client.close(closeCode, closeReason);
-
-            // Force-close clients that do not complete the close handshake.
-            setTimeout(() => {
-                if (client.readyState !== WebSocket.CLOSED) {
-                    client.terminate();
-                }
-            }, 2000);
-        }
+      if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING)
+        client.close(1000, 'Game ended');
     }
+  }, 100);
 }
 
-function resetMatchIfEmpty() {
-    if (clients.length === 0) {
-        negotiated = false;
-        shuttingDown = false;
-    }
-}
+wss.on('connection', (ws) => {
+  if (clients.size >= 2 || matchClosed) {
+    ws.close(1000, 'Match unavailable');
+    return;
+  }
 
-wss.on("connection", ws => {
-    if (clients.length >= 2 || shuttingDown) {
-        ws.close(1013, "Server full");
-        return;
-    }
+  clients.add(ws);
+  console.log(`Client ${clients.size - 1} connected`);
 
-    clients.push(ws);
-    const clientId = clients.length - 1;
-    console.log(`Client ${clientId} connected`);
+  if (clients.size === 2) {
+    const [ally, enemy] = clients;
+    send(ally, { type: 'side assignment', side: 'ally' });
+    send(enemy, { type: 'side assignment', side: 'enemy' });
+    console.log('Two clients negotiated; side assignments sent');
+  }
 
-    if (clients.length === 2) {
-        negotiated = true;
-        console.log("Both clients connected; assigning sides");
-
-        clients.forEach((client, index) => {
-            sendJson(
-                client,
-                {
-                    type: "side assignment",
-                    side: index === 0 ? "ally" : "enemy"
-                },
-                error => {
-                    if (error) {
-                        console.error("Side assignment failed:", error.message);
-                        finishMatch(
-                            { type: "opponent disconnected" },
-                            1001,
-                            "Side assignment failed"
-                        );
-                    }
-                }
-            );
-        });
+  ws.on('message', (data) => {
+    let packet;
+    try {
+      packet = JSON.parse(data.toString());
+    } catch (error) {
+      console.warn('Ignoring invalid JSON packet:', error.message);
+      return;
     }
 
-    ws.on("message", (data, isBinary) => {
-        if (!negotiated || shuttingDown) return;
+    if (packet && String(packet.type).toLowerCase() === 'game end') {
+      closeMatch(packet.winner);
+      return;
+    }
 
-        let packet;
-        try {
-            packet = JSON.parse(data.toString());
-        } catch {
-            console.warn(`Ignoring invalid packet from client ${clientId}`);
-            return;
-        }
+    for (const client of clients) {
+      if (client !== ws) send(client, packet);
+    }
+  });
 
-        const type = String(packet.type || "").trim().toLowerCase();
+  ws.on('close', () => {
+    clients.delete(ws);
+    console.log('Client disconnected');
+    if (!matchClosed) closeMatch('');
+    if (clients.size === 0) matchClosed = false;
+  });
 
-        if (type === "game end" || type === "disconnect") {
-            console.log(`Client ${clientId} ended the game`);
-            finishMatch({ type: "game end" }, 1000, "Game ended");
-            return;
-        }
-
-        const other = clients.find(client => client !== ws);
-        if (!other || other.readyState !== WebSocket.OPEN) return;
-
-        // Preserve text packets as text so the Unity client can parse the JSON.
-        other.send(isBinary ? data : data.toString(), { binary: isBinary });
-    });
-
-    ws.on("close", () => {
-        console.log(`Client ${clientId} disconnected`);
-        clients = clients.filter(client => client !== ws);
-
-        if (negotiated && !shuttingDown && clients.length > 0) {
-            finishMatch(
-                { type: "opponent disconnected" },
-                1001,
-                "Opponent disconnected"
-            );
-        }
-
-        resetMatchIfEmpty();
-    });
-
-    ws.on("error", error => {
-        console.error(`Client ${clientId} error:`, error.message);
-    });
+  ws.on('error', (error) => console.error(error));
 });
 
-console.log("Relay server listening on port 8080");
+wss.on('listening', () => console.log(`Relay server listening on port ${port}`));
