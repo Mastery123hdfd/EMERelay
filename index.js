@@ -9,10 +9,10 @@ function send(client, packet) {
   if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(packet));
 }
 
-function closeMatch(winner) {
+function closeMatch(winner, packetType = 'game end') {
   if (matchClosed) return;
   matchClosed = true;
-  const packet = JSON.stringify({ type: 'game end', winner: winner || '' });
+  const packet = JSON.stringify({ type: packetType, winner: winner || '' });
   for (const client of clients) {
     if (client.readyState === WebSocket.OPEN) client.send(packet);
   }
@@ -32,6 +32,8 @@ wss.on('connection', (ws) => {
   }
 
   clients.add(ws);
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
   console.log(`Client ${clients.size - 1} connected`);
 
   if (clients.size === 2) {
@@ -51,7 +53,7 @@ wss.on('connection', (ws) => {
     }
 
     if (packet && String(packet.type).toLowerCase() === 'game end') {
-      closeMatch(packet.winner);
+      closeMatch(packet.winner, 'game end');
       return;
     }
 
@@ -63,11 +65,26 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     clients.delete(ws);
     console.log('Client disconnected');
-    if (!matchClosed) closeMatch('');
+    if (!matchClosed && clients.size > 0)
+      closeMatch('', 'opponent disconnected');
     if (clients.size === 0) matchClosed = false;
   });
 
   ws.on('error', (error) => console.error(error));
 });
+
+// Detect dead TCP connections that never complete a WebSocket close handshake.
+const heartbeat = setInterval(() => {
+  for (const client of clients) {
+    if (!client.isAlive) {
+      client.terminate();
+      continue;
+    }
+    client.isAlive = false;
+    client.ping();
+  }
+}, 15000);
+
+wss.on('close', () => clearInterval(heartbeat));
 
 wss.on('listening', () => console.log(`Relay server listening on port ${port}`));
