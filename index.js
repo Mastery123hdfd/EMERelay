@@ -3,44 +3,58 @@ const WebSocket = require('ws');
 const port = Number(process.env.PORT || 8080);
 const wss = new WebSocket.Server({ port });
 const clients = new Set();
-let matchClosed = false;
+const matchByClient = new WeakMap();
+let waitingClient = null;
+let nextMatchId = 1;
 
 function send(client, packet) {
-  if (client.readyState === WebSocket.OPEN) client.send(JSON.stringify(packet));
+  if (client && client.readyState === WebSocket.OPEN) {
+    client.send(JSON.stringify(packet));
+  }
 }
 
-function closeMatch(winner, packetType = 'game end') {
-  if (matchClosed) return;
-  matchClosed = true;
-  const packet = JSON.stringify({ type: packetType, winner: winner || '' });
-  for (const client of clients) {
-    if (client.readyState === WebSocket.OPEN) client.send(packet);
-  }
-  // Let the end packet flush before closing both connections.
+function closeMatch(match, packetType, winner = '', closeReason = 'Match ended') {
+  if (!match || match.ended) return;
+  match.ended = true;
+
+  const packet = { type: packetType, winner: winner || '' };
+  for (const client of match.clients) send(client, packet);
+
+  // Give both peers time to receive the final packet before closing their sockets.
   setTimeout(() => {
-    for (const client of clients) {
+    for (const client of match.clients) {
       if (client.readyState === WebSocket.OPEN || client.readyState === WebSocket.CONNECTING)
-        client.close(1000, 'Game ended');
+        client.close(1000, closeReason);
     }
   }, 100);
 }
 
-wss.on('connection', (ws) => {
-  if (clients.size >= 2 || matchClosed) {
-    ws.close(1000, 'Match unavailable');
-    return;
-  }
+function pairClients(ally, enemy) {
+  const match = {
+    id: nextMatchId++,
+    clients: [ally, enemy],
+    ended: false
+  };
+  matchByClient.set(ally, match);
+  matchByClient.set(enemy, match);
 
+  send(ally, { type: 'side assignment', side: 'ally' });
+  send(enemy, { type: 'side assignment', side: 'enemy' });
+  console.log(`Match ${match.id} paired: ally and enemy assigned`);
+}
+
+wss.on('connection', (ws) => {
   clients.add(ws);
   ws.isAlive = true;
   ws.on('pong', () => { ws.isAlive = true; });
-  console.log(`Client ${clients.size - 1} connected`);
 
-  if (clients.size === 2) {
-    const [ally, enemy] = clients;
-    send(ally, { type: 'side assignment', side: 'ally' });
-    send(enemy, { type: 'side assignment', side: 'enemy' });
-    console.log('Two clients negotiated; side assignments sent');
+  if (waitingClient == null || waitingClient.readyState !== WebSocket.OPEN) {
+    waitingClient = ws;
+    console.log('Client connected and waiting for an opponent');
+  } else {
+    const ally = waitingClient;
+    waitingClient = null;
+    pairClients(ally, ws);
   }
 
   ws.on('message', (data) => {
@@ -52,28 +66,42 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    if (packet && String(packet.type).toLowerCase() === 'game end') {
-      closeMatch(packet.winner, 'game end');
+    const match = matchByClient.get(ws);
+    if (!match || match.ended) {
+      console.warn('Ignoring a packet from a client that is not in an active match');
       return;
     }
 
-    for (const client of clients) {
+    const type = packet && String(packet.type || '').trim().toLowerCase();
+    if (type === 'game end') {
+      closeMatch(match, 'game end', packet.winner, 'Game ended');
+      return;
+    }
+    if (type === 'disconnect' || type === 'leave match') {
+      closeMatch(match, 'opponent disconnected', '', 'Opponent disconnected');
+      return;
+    }
+
+    for (const client of match.clients) {
       if (client !== ws) send(client, packet);
     }
   });
 
   ws.on('close', () => {
     clients.delete(ws);
-    console.log('Client disconnected');
-    if (!matchClosed && clients.size > 0)
-      closeMatch('', 'opponent disconnected');
-    if (clients.size === 0) matchClosed = false;
+    if (waitingClient === ws) waitingClient = null;
+
+    const match = matchByClient.get(ws);
+    if (match && !match.ended)
+      closeMatch(match, 'opponent disconnected', '', 'Opponent disconnected');
+
+    console.log(`Client disconnected${match ? ` from match ${match.id}` : ''}`);
   });
 
   ws.on('error', (error) => console.error(error));
 });
 
-// Detect dead TCP connections that never complete a WebSocket close handshake.
+// Detect half-open connections so an abruptly lost peer is removed from its own match.
 const heartbeat = setInterval(() => {
   for (const client of clients) {
     if (!client.isAlive) {
@@ -86,5 +114,4 @@ const heartbeat = setInterval(() => {
 }, 15000);
 
 wss.on('close', () => clearInterval(heartbeat));
-
 wss.on('listening', () => console.log(`Relay server listening on port ${port}`));
